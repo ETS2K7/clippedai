@@ -71,6 +71,13 @@ class ClipFarmer:
         )
         self.dedup = ClipDeduplicator(max_overlap_fraction=0.35)
 
+        # Creator output deliverables folder: clips/<Stream_Title>/
+        from .cli_runner import sanitize_folder_name
+        self.dest_dir = PROJECT_DIR / "clips" / sanitize_folder_name(self.stream_title)
+        self.assets_dir = self.dest_dir / "assets"
+        self.dest_dir.mkdir(parents=True, exist_ok=True)
+        self.assets_dir.mkdir(parents=True, exist_ok=True)
+
         self._stop_event = threading.Event()
         self.total_generated_clips = 0
         self.farmed_clips: List[Dict[str, Any]] = []
@@ -201,6 +208,20 @@ class ClipFarmer:
                 self.total_generated_clips += 1
                 accepted_in_window += 1
 
+                # Copy final deliverable to clips/<Stream_Title>/
+                dest_video = self.dest_dir / f"clip_{self.total_generated_clips}.mp4"
+                try:
+                    if clip.get("video_path") and os.path.exists(clip["video_path"]):
+                        shutil.copy2(clip["video_path"], dest_video)
+                    if clip.get("thumbnail_path") and os.path.exists(clip["thumbnail_path"]):
+                        shutil.copy2(clip["thumbnail_path"], self.assets_dir / f"clip_{self.total_generated_clips}_thumb.jpg")
+                    if clip.get("srt_path") and os.path.exists(clip["srt_path"]):
+                        shutil.copy2(clip["srt_path"], self.assets_dir / f"clip_{self.total_generated_clips}_subtitles.srt")
+                except Exception as copy_err:
+                    logger.warning("Could not copy clip deliverables: %s", copy_err)
+
+                final_video_path = str(dest_video) if dest_video.exists() else clip.get("video_path")
+
                 clip_payload = {
                     "clip_number": self.total_generated_clips,
                     "title": clip.get("title"),
@@ -208,7 +229,7 @@ class ClipFarmer:
                     "stream_end": global_end,
                     "duration": clip.get("duration"),
                     "virality_score": clip.get("virality_score"),
-                    "video_path": clip.get("video_path"),
+                    "video_path": final_video_path,
                     "thumbnail_path": clip.get("thumbnail_path"),
                     "seo_pack": clip.get("seo_pack"),
                 }

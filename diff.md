@@ -46,9 +46,9 @@ This document logs all changes made to the codebase, tracking exact files create
 - **Rationale:** Stream wall-clock timestamp registry that checks overlap fraction (IoU) to eliminate duplicate clips from consecutive sliding windows.
 
 ### 7. `backend/src/addons/clip_farming/coordinator.py` (New file)
-- **Action:** Created.
+- **Action:** Created & enhanced.
 - **Lines:** 1–250
-- **Rationale:** Master orchestrator connecting background stream recording to the frozen core clipping pipeline (`run_pipeline`), managing the clip limits and lifecycle.
+- **Rationale:** Master orchestrator connecting background stream recording to the frozen core clipping pipeline (`run_pipeline`), managing the clip limits, lifecycle, and automatically copying finished deliverables (`clip_X.mp4`, subtitles, thumbnails) into creator-facing `clips/<Stream_Title>/` directory.
 
 ### 8. `backend/src/addons/clip_farming/cli_runner.py` (New file)
 - **Action:** Created.
@@ -66,8 +66,8 @@ This document logs all changes made to the codebase, tracking exact files create
 - **Rationale:** Integration test simulating live stream ingestion, candidate window clipping, deduplication, and max clip limit enforcement.
 
 ### 11. `backend/requirements.txt` (Modified)
-- **Action:** Fixed `scenedetect<0.6.0`, added `pandas`, `python_speech_features`, and `tqdm`.
-- **Rationale:** TalkNet's `demoTalkNet.py` imports `scenedetect.video_manager.VideoManager`, which was removed in `scenedetect>=0.7.0`. Pinning `<0.6.0` ensures TalkNet active speaker tracking loads cleanly.
+- **Action:** Pinned `scenedetect==0.6.2`, added `pandas`, `python_speech_features`, and `tqdm`.
+- **Rationale:** `scenedetect==0.6.2` is the exact bridge version that simultaneously supports the modern `from scenedetect import detect` API (required by `video_processing.py`) and the legacy `from scenedetect.video_manager import VideoManager` (required by TalkNet in `demoTalkNet.py`).
 
 ---
 
