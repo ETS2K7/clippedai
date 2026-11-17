@@ -7,7 +7,7 @@ python-dotenv>=1.0.0
 numpy>=1.24.0
 scipy>=1.11.0
 opencv-python>=4.8.0
-scenedetect<0.6.0
+scenedetect==0.6.2
 pandas>=2.0.0
 python_speech_features>=0.6
 tqdm>=4.60.0
