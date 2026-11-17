@@ -65,6 +65,10 @@ This document logs all changes made to the codebase, tracking exact files create
 - **Lines:** 1–120
 - **Rationale:** Integration test simulating live stream ingestion, candidate window clipping, deduplication, and max clip limit enforcement.
 
+### 11. `backend/requirements.txt` (Modified)
+- **Action:** Fixed `scenedetect<0.6.0`, added `pandas`, `python_speech_features`, and `tqdm`.
+- **Rationale:** TalkNet's `demoTalkNet.py` imports `scenedetect.video_manager.VideoManager`, which was removed in `scenedetect>=0.7.0`. Pinning `<0.6.0` ensures TalkNet active speaker tracking loads cleanly.
+
 ---
 
 ## Immutable Files Verification
