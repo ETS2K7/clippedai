@@ -132,7 +132,24 @@ def main():
     parser.add_argument("--aspect-ratio", choices=["9:16", "original"], default=None, help="Aspect ratio (9:16 or original)")
     parser.add_argument("--no-clip", "--full-video", dest="full_video", action="store_true", default=False, help="Process full video without clipping")
     parser.add_argument("--focus", default=None, help="Specific moment or keyword to prioritize")
+    parser.add_argument("--farm", dest="farm_target", default=None, help="YouTube live stream URL or channel handle for automated ClipFarming")
+    parser.add_argument("--farm-channel", dest="farm_channel", default=None, help="Monitor a creator/channel until they go live")
+    parser.add_argument("--from-start", dest="from_start", action="store_true", default=None, help="Rewind to beginning of live stream (DVR buffer)")
+    parser.add_argument("--max-clips", dest="max_clips", type=int, default=None, help="Max clips to farm before stopping (default: uncapped)")
     cli_args, _ = parser.parse_known_args()
+
+    # Check if ClipFarming mode is explicitly invoked via CLI flag
+    farm_target = cli_args.farm_channel or cli_args.farm_target
+    if farm_target:
+        from src.addons.clip_farming.cli_runner import run_farming_cli
+        run_farming_cli(
+            target=farm_target,
+            from_start=cli_args.from_start,
+            max_clips=cli_args.max_clips,
+            aspect_ratio=cli_args.aspect_ratio or "9:16",
+            user_focus=cli_args.focus,
+        )
+        return
 
     # 1. Resolve Video Source (via flag/arg or interactive prompt)
     initial_source = cli_args.url or cli_args.source
@@ -150,6 +167,17 @@ def main():
         if not cleaned_source:
             print("❌ Input cannot be empty. Please try again.\n")
             continue
+
+        if cleaned_source.startswith("@") or "/live" in cleaned_source:
+            from src.addons.clip_farming.cli_runner import run_farming_cli
+            run_farming_cli(
+                target=cleaned_source,
+                from_start=cli_args.from_start,
+                max_clips=cli_args.max_clips,
+                aspect_ratio=cli_args.aspect_ratio or "9:16",
+                user_focus=cli_args.focus,
+            )
+            return
 
         if extract_youtube_id(cleaned_source):
             video_source = cleaned_source
