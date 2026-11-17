@@ -52,6 +52,10 @@ class StreamRecorder:
         self._seen_chunks = set()
 
         self.csv_path = self.output_dir / "chunks.csv"
+        self.ytdlp_log_path = self.output_dir / "ytdlp.log"
+        self.ffmpeg_log_path = self.output_dir / "ffmpeg.log"
+        self._ytdlp_log_file = None
+        self._ffmpeg_log_file = None
         self.error_message: Optional[str] = None
 
     def start(self):
@@ -90,10 +94,14 @@ class StreamRecorder:
         ]
 
         try:
+            # Route stderr to log files on disk rather than OS pipe to prevent 64KB kernel buffer deadlocks
+            self._ytdlp_log_file = open(self.ytdlp_log_path, "w", encoding="utf-8")
+            self._ffmpeg_log_file = open(self.ffmpeg_log_path, "w", encoding="utf-8")
+
             self.ytdlp_proc = subprocess.Popen(
                 ytdlp_cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=self._ytdlp_log_file,
                 bufsize=10**7,
             )
 
@@ -101,7 +109,7 @@ class StreamRecorder:
                 ffmpeg_cmd,
                 stdin=self.ytdlp_proc.stdout,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stderr=self._ffmpeg_log_file,
             )
 
             # Allow ytdlp to receive SIGPIPE if ffmpeg exits
@@ -166,14 +174,24 @@ class StreamRecorder:
             # Check if processes exited unexpectedly
             if self.ffmpeg_proc and self.ffmpeg_proc.poll() is not None:
                 if not self._stop_event.is_set():
-                    stderr = self.ffmpeg_proc.stderr.read().decode("utf-8", errors="replace") if self.ffmpeg_proc.stderr else ""
-                    logger.warning("FFmpeg recorder process exited with code %s: %s", self.ffmpeg_proc.returncode, stderr[-300:])
+                    err_snippet = ""
+                    if self.ffmpeg_log_path.exists():
+                        try:
+                            err_snippet = self.ffmpeg_log_path.read_text(encoding="utf-8")[-400:]
+                        except Exception:
+                            pass
+                    logger.warning("FFmpeg recorder process exited with code %s: %s", self.ffmpeg_proc.returncode, err_snippet)
                 break
 
             if self.ytdlp_proc and self.ytdlp_proc.poll() is not None:
                 if not self._stop_event.is_set():
-                    stderr = self.ytdlp_proc.stderr.read().decode("utf-8", errors="replace") if self.ytdlp_proc.stderr else ""
-                    logger.warning("yt-dlp recorder process exited with code %s: %s", self.ytdlp_proc.returncode, stderr[-300:])
+                    err_snippet = ""
+                    if self.ytdlp_log_path.exists():
+                        try:
+                            err_snippet = self.ytdlp_log_path.read_text(encoding="utf-8")[-400:]
+                        except Exception:
+                            pass
+                    logger.warning("yt-dlp recorder process exited with code %s: %s", self.ytdlp_proc.returncode, err_snippet)
                 break
 
             time.sleep(1.0)
@@ -203,5 +221,13 @@ class StreamRecorder:
 
         if self._watcher_thread and self._watcher_thread.is_alive():
             self._watcher_thread.join(timeout=2)
+
+        # Close log file handles
+        for f in (self._ffmpeg_log_file, self._ytdlp_log_file):
+            if f:
+                try:
+                    f.close()
+                except Exception:
+                    pass
 
         logger.info("StreamRecorder stopped.")

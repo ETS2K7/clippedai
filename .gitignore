@@ -29,6 +29,7 @@ clips/
 *.wav
 *.ass
 *.srt
+*.part
 !docs/media/*
 
 # Model weights

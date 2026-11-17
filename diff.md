@@ -32,8 +32,8 @@ This document logs all changes made to the codebase, tracking exact files create
 
 ### 4. `backend/src/addons/clip_farming/recorder.py` (New file)
 - **Action:** Created.
-- **Lines:** 1–190
-- **Rationale:** Real-time stream scraper using `yt-dlp` piped to `ffmpeg` segment muxer (`-c copy`) for 0% CPU chunking, with live chunk notification callback.
+- **Lines:** 1–225
+- **Rationale:** Real-time stream scraper using `yt-dlp` piped to `ffmpeg` segment muxer (`-c copy`) for 0% CPU chunking, with live chunk notification callback. Routes stderr to persistent disk log files (`ytdlp.log`, `ffmpeg.log`) to prevent OS pipe buffer deadlocks.
 
 ### 5. `backend/src/addons/clip_farming/buffer.py` (New file)
 - **Action:** Created.
