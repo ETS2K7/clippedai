@@ -1,0 +1,43 @@
+:root {
+  /* ClippedAI Design Language (anchored to DESIGN.md) */
+  --primary: #141414;
+  --on-primary: #ffffff;
+  --ink: #141414;
+  --ink-soft: #262626;
+  --text-muted: #666666;
+  --text-faint: #9e9e9e;
+
+  --canvas: #ffffff;
+  --canvas-soft: #f5f5f5;
+  --surface-hover: #ececec;
+  --field: #f2f2f2;
+  --hairline-soft: #efefef;
+  --hairline: #e2e2e2;
+
+  --accent: #0066ff;
+  --accent-soft: #eef4ff;
+  --success: #12805c;
+  --success-soft: #ebf7f2;
+  --danger: #d92d20;
+  --danger-soft: #fef2f2;
+  --warning: #b54708;
+  --warning-soft: #fff6ed;
+
+  --stage-bg: #111111;
+
+  --radius-xs: 8px;
+  --radius-sm: 14px;
+  --radius-md: 20px;
+  --radius-lg: 24px;
+  --radius-full: 9999px;
+
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --sidebar-width: 248px;
+  --topbar-height: 60px;
+
+  /* Accessible scrollbar tokens (>= 3:1 thumb contrast) */
+  --scrollbar-thumb: #8a8a8a;
+  --scrollbar-track: #f5f5f5;
+}

@@ -129,7 +129,7 @@ def main():
     parser = argparse.ArgumentParser(description="ClippedAI — Video Clipping & Channel Automation CLI")
     parser.add_argument("source", nargs="?", default=None, help="YouTube URL or local video file path")
     parser.add_argument("--url", dest="url", default=None, help="YouTube URL or local video file path")
-    parser.add_argument("--aspect-ratio", choices=["9:16", "original"], default=None, help="Aspect ratio (9:16 or original)")
+    parser.add_argument("--aspect-ratio", choices=["9:16", "gaming_split", "original"], default=None, help="Aspect ratio (9:16, gaming_split, or original)")
     parser.add_argument("--no-clip", "--full-video", dest="full_video", action="store_true", default=False, help="Process full video without clipping")
     parser.add_argument("--focus", default=None, help="Specific moment or keyword to prioritize")
     cli_args, _ = parser.parse_known_args()

@@ -16,6 +16,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 
 logger = logging.getLogger("fast_asd_local")
 
@@ -44,13 +45,15 @@ class LocalFastASDTracker:
     Call setup() once at server startup, then process_video() per clip.
     """
     _instance = None
+    _lock = threading.Lock()
 
     @classmethod
     def get_instance(cls) -> "LocalFastASDTracker":
-        if cls._instance is None:
-            cls._instance = LocalFastASDTracker()
-            cls._instance.setup()
-        return cls._instance
+        with cls._lock:
+            if cls._instance is None:
+                cls._instance = LocalFastASDTracker()
+                cls._instance.setup()
+            return cls._instance
 
     def __init__(self):
         self.s = None
@@ -115,29 +118,32 @@ class LocalFastASDTracker:
             tf_path = tf.name
 
         try:
-            # Must chdir to talknet dir for relative save/ paths inside demoTalkNet.main()
-            os.chdir(TALKNET_DIR)
-            if TALKNET_DIR not in sys.path:
-                sys.path.insert(0, TALKNET_DIR)
+            with self._lock:
+                # Must chdir to talknet dir for relative save/ paths inside demoTalkNet.main()
+                os.chdir(TALKNET_DIR)
+                if TALKNET_DIR not in sys.path:
+                    sys.path.insert(0, TALKNET_DIR)
 
-            import demoTalkNet  # noqa: PLC0415
+                import demoTalkNet  # noqa: PLC0415
 
-            logger.info(f"[FastASD] Processing {os.path.getsize(tf_path) / 1e6:.1f}MB clip")
-            results = demoTalkNet.main(
-                s=self.s,
-                DET=self.DET,
-                video_path=tf_path,
-                start_seconds=0,
-                end_seconds=-1,
-                return_visualization=False,
-                in_memory_threshold=0,  # force disk mode for stability (same as modal_fast_asd.py)
-            )
+                logger.info(f"[FastASD] Processing {os.path.getsize(tf_path) / 1e6:.1f}MB clip")
+                try:
+                    results = demoTalkNet.main(
+                        s=self.s,
+                        DET=self.DET,
+                        video_path=tf_path,
+                        start_seconds=0,
+                        end_seconds=-1,
+                        return_visualization=False,
+                        in_memory_threshold=0,  # force disk mode for stability (same as modal_fast_asd.py)
+                    )
+                finally:
+                    os.chdir(self._original_cwd)
             result_json = json.dumps(results)
             cache_file.write_text(result_json, "utf-8")
             logger.info(f"[FastASD] Cached results securely to {cache_file.name}")
             return result_json
 
         finally:
-            os.chdir(self._original_cwd)
             if os.path.exists(tf_path):
                 os.remove(tf_path)

@@ -6,9 +6,10 @@ import shutil
 import hashlib
 import subprocess
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Any, Dict, List, Optional
 
 import cv2
+import httpx
 from config import (
     get_logger,
     STORAGE_DIR,
@@ -31,13 +32,13 @@ def _find_ytdlp() -> str:
 
 
 YOUTUBE_URL_REGEX = re.compile(
-    r"^(https?://)?(www\.|m\.)?(youtube\.com/(watch\?v=|embed/|v/)|youtu\.be/)([\w-]{11})"
+    r"^(https?://)?(www\.|m\.)?(youtube\.com/(?:watch\?v=|live/|shorts/|embed/|v/)|youtu\.be/)([\w-]{11})"
 )
 
 
 def extract_youtube_id(url: str) -> Optional[str]:
     match = YOUTUBE_URL_REGEX.search(url.strip())
-    return match.group(5) if match else None
+    return match.group(4) if match else None
 
 
 def get_source_fingerprint(video_source: str) -> str:
@@ -157,6 +158,251 @@ def extract_audio(
         return fallback_path
 
 
+def probe_youtube_metadata(url: str) -> Dict[str, Any]:
+    """Fetches YouTube video metadata (duration, title, channel, captions) without downloading video."""
+    video_id = extract_youtube_id(url)
+    if not video_id:
+        raise ValueError(f"Invalid YouTube URL: {url}")
+
+    cmd = [
+        _find_ytdlp(),
+        "-J",
+        "--no-playlist",
+        "--skip-download",
+        "--extractor-args", "youtube:player_client=default,web",
+        url,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+    if res.returncode != 0 or not res.stdout.strip():
+        raise RuntimeError(f"Could not fetch YouTube metadata: {res.stderr[-300:]}")
+    data = json.loads(res.stdout)
+    return data
+
+
+def fetch_youtube_auto_words(metadata: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    Downloads YouTube's json3 captions/auto-captions in ~2s for $0 and converts them
+    to word-level `[{text, start, end}]` dicts (start/end in milliseconds).
+    """
+    en_tracks = (
+        (metadata.get("subtitles") or {}).get("en")
+        or (metadata.get("automatic_captions") or {}).get("en")
+        or []
+    )
+    if not en_tracks:
+        # Fallback to any English variant (e.g. en-US, en-orig)
+        for src in (metadata.get("subtitles") or {}, metadata.get("automatic_captions") or {}):
+            for k, v in src.items():
+                if str(k).lower().startswith("en") and v:
+                    en_tracks = v
+                    break
+            if en_tracks:
+                break
+
+    j3 = next((c for c in en_tracks if c.get("ext") == "json3" and c.get("url")), None)
+    if not j3:
+        return []
+
+    resp = httpx.get(j3["url"], timeout=25.0, follow_redirects=True)
+    if not resp.is_success:
+        return []
+    payload = resp.json()
+    words: List[Dict[str, Any]] = []
+    for ev in payload.get("events") or []:
+        base_ms = int(ev.get("tStartMs", 0))
+        dur_ms = max(120, int(ev.get("dDurationMs", 0)))
+        segs = ev.get("segs") or []
+        raw_tokens: List[tuple[int, str]] = []
+        for seg in segs:
+            txt = str(seg.get("utf8") or "").strip()
+            if not txt or txt == "\n":
+                continue
+            off = int(seg.get("tOffsetMs", 0))
+            for tok in txt.split():
+                raw_tokens.append((base_ms + off, tok))
+        for i, (w_start, tok) in enumerate(raw_tokens):
+            if i + 1 < len(raw_tokens):
+                w_end = max(w_start + 60, raw_tokens[i + 1][0])
+            else:
+                w_end = max(w_start + 80, base_ms + dur_ms)
+            words.append({"text": tok, "start": w_start, "end": w_end})
+    return words
+
+
+_CHAT_HYPE_RE = re.compile(
+    r"\b(?:lmao+|lmfao+|clip|clip it|no way|wtf|w+|cooked|insane|crazy|nah+|bro+|omfg|omg|holyy+|deadass|goat|ratio)\b|[💀😭😂🤣🔥🤯😱]",
+    re.IGNORECASE,
+)
+
+
+def extract_youtube_hype_peaks(
+    url: str,
+    metadata: Dict[str, Any],
+    work_dir: Optional[Path] = None,
+    max_peaks: int = 35,
+) -> List[Dict[str, Any]]:
+    """
+    Extracts audience-verified hype timestamps from YouTube Most-Replayed heatmap
+    and/or YouTube Live Chat Replay spikes (velocity + hype token bursts).
+    Returns sorted peak dicts: `{time_s, score, source, note}`.
+    """
+    peaks: List[Dict[str, Any]] = []
+
+    # 1. Instant signal: YouTube Most-Replayed heatmap (when present on VODs)
+    heatmap = metadata.get("heatmap") or []
+    if isinstance(heatmap, list) and len(heatmap) >= 5:
+        vals = [float(b.get("value") or 0.0) for b in heatmap]
+        for i, bucket in enumerate(heatmap):
+            val = vals[i]
+            if val < 0.55:
+                continue
+            left = vals[i - 1] if i > 0 else 0.0
+            right = vals[i + 1] if i + 1 < len(vals) else 0.0
+            if val >= left and val >= right:
+                mid_s = (float(bucket.get("start_time", 0.0)) + float(bucket.get("end_time", 0.0))) / 2.0
+                peaks.append({
+                    "time_s": round(mid_s, 1),
+                    "score": round(val * 100.0, 1),
+                    "source": "heatmap",
+                    "note": f"YouTube most-replayed peak ({val:.2f})",
+                })
+
+    # 2. Audience signal: YouTube Live Chat Replay (when available on archived live streams)
+    subs = metadata.get("subtitles") or {}
+    if "live_chat" in subs and work_dir is not None:
+        chat_dir = work_dir / "chat_probe"
+        chat_dir.mkdir(parents=True, exist_ok=True)
+        out_tpl = str(chat_dir / "chat.%(ext)s")
+        cmd = [
+            _find_ytdlp(),
+            "--no-playlist",
+            "--skip-download",
+            "--write-subs",
+            "--sub-langs", "live_chat",
+            "--output", out_tpl,
+            url,
+        ]
+        try:
+            # Cap chat download to 75s so massive 24h streams never stall the pipeline;
+            # yt-dlp writes JSONL incrementally so even partial chat covers early hours cleanly.
+            subprocess.run(cmd, capture_output=True, text=True, timeout=75)
+        except subprocess.TimeoutExpired:
+            logger.info("Live chat replay download hit 75s budget; parsing downloaded messages so far")
+        except Exception as exc:
+            logger.warning("Live chat replay probe skipped: %s", exc)
+
+        chat_files = list(chat_dir.glob("*.live_chat.json*"))
+        if chat_files:
+            bin_sec = 15.0
+            bins: Dict[int, Dict[str, Any]] = {}
+            try:
+                with open(chat_files[0], "r", encoding="utf-8", errors="ignore") as fh:
+                    for line in fh:
+                        if "videoOffsetTimeMsec" not in line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except Exception:
+                            continue
+                        act = ev.get("replayChatItemAction") or {}
+                        off_raw = act.get("videoOffsetTimeMsec")
+                        if off_raw is None:
+                            continue
+                        off_s = float(off_raw) / 1000.0
+                        if off_s < 0:
+                            continue
+                        b_idx = int(off_s // bin_sec)
+                        b = bins.setdefault(b_idx, {"count": 0, "hype": 0, "samples": []})
+                        b["count"] += 1
+                        # Extract text snippet from message runs
+                        for item in act.get("actions") or []:
+                            renderer = (
+                                (item.get("addChatItemAction") or {})
+                                .get("item", {})
+                                .get("liveChatTextMessageRenderer")
+                            )
+                            if not renderer:
+                                continue
+                            runs = (renderer.get("message") or {}).get("runs") or []
+                            msg_txt = "".join(str(r.get("text") or "") for r in runs).strip()
+                            if msg_txt:
+                                if _CHAT_HYPE_RE.search(msg_txt):
+                                    b["hype"] += 1
+                                    if len(b["samples"]) < 4:
+                                        b["samples"].append(msg_txt[:48])
+            except Exception as exc:
+                logger.warning("Live chat replay parsing failed: %s", exc)
+            finally:
+                try:
+                    for cf in chat_files:
+                        cf.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+            if len(bins) >= 6:
+                scores_raw = [b["count"] + b["hype"] * 1.8 for b in bins.values()]
+                med = float(sorted(scores_raw)[len(scores_raw) // 2])
+                mad = max(3.0, float(sorted(abs(x - med) for x in scores_raw)[len(scores_raw) // 2]))
+                for b_idx, b in bins.items():
+                    raw_val = b["count"] + b["hype"] * 1.8
+                    z = (raw_val - med) / mad
+                    if z >= 2.2 and b["count"] >= 8:
+                        sample_str = ", ".join(f'"{s}"' for s in b["samples"][:3])
+                        peaks.append({
+                            "time_s": round(b_idx * bin_sec + bin_sec * 0.5, 1),
+                            "score": round(min(100.0, 60.0 + z * 8.0), 1),
+                            "source": "live_chat",
+                            "note": f"Chat spike ({b['count']} msgs/15s, {b['hype']} hype: {sample_str})",
+                        })
+
+    # Deduplicate peaks within 55 seconds, keeping highest score
+    peaks.sort(key=lambda p: p["score"], reverse=True)
+    deduped: List[Dict[str, Any]] = []
+    for p in peaks:
+        if all(abs(p["time_s"] - k["time_s"]) >= 55.0 for k in deduped):
+            deduped.append(p)
+            if len(deduped) >= max_peaks:
+                break
+    deduped.sort(key=lambda p: p["time_s"])
+    if deduped:
+        logger.info(
+            "Extracted %d audience hype peak(s) (%s)",
+            len(deduped),
+            ", ".join(sorted({p["source"] for p in deduped})),
+        )
+    return deduped
+
+
+def download_youtube_section(
+    url: str,
+    start_s: float,
+    end_s: float,
+    output_path: Path,
+) -> str:
+    """Downloads only a specific `[start_s, end_s]` range of a YouTube VOD via yt-dlp."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.exists() and output_path.stat().st_size > 20_000:
+        return str(output_path)
+
+    s_t = max(0.0, float(start_s))
+    e_t = max(s_t + 5.0, float(end_s))
+    cmd = [
+        _find_ytdlp(),
+        "--no-playlist",
+        "--format", "bestvideo[height<=2160][format_note!*=?Premium]+bestaudio/best[height<=2160]/best",
+        "--merge-output-format", "mp4",
+        "--download-sections", f"*{s_t:.2f}-{e_t:.2f}",
+        "--retries", "6",
+        "--fragment-retries", "6",
+        "--output", str(output_path),
+        url,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    if res.returncode != 0 or not output_path.exists():
+        raise RuntimeError(f"YouTube section download failed ({s_t:.0f}s-{e_t:.0f}s): {res.stderr[-300:]}")
+    return str(output_path)
+
+
 def download_youtube(url: str, output_dir: Optional[Path] = None) -> Dict[str, Any]:
     """
     Downloads YouTube video via yt-dlp, constrained to 1080p max.
@@ -186,7 +432,7 @@ def download_youtube(url: str, output_dir: Optional[Path] = None) -> Dict[str, A
         cmd = [
             _find_ytdlp(),
             "--no-playlist",
-            "--format", "bestvideo[height<=1080][format_note!*=?Premium]+bestaudio/best[height<=1080]/best",
+            "--format", "bestvideo[height<=2160][format_note!*=?Premium]+bestaudio/best[height<=2160]/best",
             "--merge-output-format", "mp4",
             "--retries", "10",
             "--fragment-retries", "10",

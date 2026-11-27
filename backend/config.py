@@ -38,7 +38,7 @@ logging.basicConfig(
 )
 
 # Silence noisy external libraries
-for lib in ("urllib3", "httpx", "httpcore", "yt_dlp"):
+for lib in ("urllib3", "httpx", "httpx2", "httpcore", "yt_dlp", "google_genai.models", "google_genai._api_client"):
     logging.getLogger(lib).setLevel(logging.WARNING)
 
 def get_logger(name: str) -> logging.Logger:
@@ -70,7 +70,7 @@ CROP_WIDTH_1 = 608  # 9:16 window width from 1080p source (1080 * 9 / 16 = 607.5
 STATIONARY_STD_THRESHOLD = 0.06
 CLUSTER_GAP = 0.04
 SIGMA_SMOOTHING = 12
-MIN_CLIP_DURATION = 20.0
-MAX_CLIP_DURATION = 60.0
+MIN_CLIP_DURATION = 8.0
+MAX_CLIP_DURATION = 48.0
 
 DEFAULT_FONT_PATH = FONTS_DIR / "Komika_Axis.ttf"

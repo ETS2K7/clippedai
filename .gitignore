@@ -1,6 +1,7 @@
 # Environments
 .env
 .env*.local
+backend/.social_tokens.json
 venv/
 .venv/
 env/
@@ -44,3 +45,9 @@ Thumbs.db
 
 # Internal / Meta
 hackathon.md
+
+# Desktop App (Tauri / Vite)
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/

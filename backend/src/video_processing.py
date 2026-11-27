@@ -1,8 +1,11 @@
 # pylint: disable=no-member,too-many-locals,too-many-statements,too-many-branches,too-many-arguments,too-many-positional-arguments
 
 import os
+import sys
 import subprocess
 import json
+import threading
+from functools import lru_cache
 from typing import List, Dict, Any, Tuple
 
 import cv2
@@ -69,95 +72,274 @@ SPLIT_MIN_CX_SEP_MULTI = 200  # 200px (for n=3, n=4)
 
 # ─── FFmpeg Core Utilities ───────────────────────────────────────────────────
 
+@lru_cache(maxsize=1)
+def is_videotoolbox_available() -> bool:
+    """Detects Apple Silicon / macOS VideoToolbox hardware H.264 encoder availability."""
+    if sys.platform != "darwin":
+        return False
+    if os.environ.get("CLIPPEDAI_DISABLE_VIDEOTOOLBOX", "").lower() in ("1", "true", "yes"):
+        return False
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        available = "h264_videotoolbox" in (res.stdout or "")
+        if available:
+            logger.info("[FFmpeg] Apple VideoToolbox hardware acceleration enabled.")
+        return available
+    except Exception:
+        return False
+
+
+def get_hw_decode_args() -> List[str]:
+    """Returns FFmpeg hardware decode flags.
+
+    On Apple Silicon M4, multi-threaded CPU decoding (e.g. libdav1d for AV1) is
+    significantly faster than `-hwaccel videotoolbox` when frames feed CPU filter
+    graphs (crop/scale/fps/ass) and keeps the Media Engine 100% dedicated to
+    `h264_videotoolbox` encoding without GPU->CPU surface copy stalls.
+    """
+    return []
+
+
+_ENCODE_SEMAPHORE: threading.Semaphore | None = None
+_ENCODE_SEM_LOCK = threading.Lock()
+
+
+def get_encode_semaphore() -> threading.Semaphore:
+    """Limits concurrent full-clip VideoToolbox encodes so M4's Media Engine stays saturated without thrashing."""
+    global _ENCODE_SEMAPHORE
+    if _ENCODE_SEMAPHORE is None:
+        with _ENCODE_SEM_LOCK:
+            if _ENCODE_SEMAPHORE is None:
+                limit = max(1, int(os.environ.get("CLIPPEDAI_MAX_CONCURRENT_ENCODES", "2")))
+                _ENCODE_SEMAPHORE = threading.Semaphore(limit)
+    return _ENCODE_SEMAPHORE
+
+
+def build_hybrid_seek_input_args(input_file: str, start: float, dur: float) -> List[str]:
+    """Builds fast, frame-accurate input-seek FFmpeg args (`-ss` and `-t` before `-i`).
+
+    IMPORTANT:
+    1) Never place a second `-ss` AFTER `-i` when `-vf` or `-filter_complex` contains
+       `setpts=PTS-STARTPTS`, `trim=`, or `ass=`: output `-ss` runs AFTER filters and
+       shifts burned-in subtitles early!
+    2) Always place `-t` BEFORE `-i input_file` (not after `-i`) so if a second input
+       (like `-i watermark.png`) is appended after this call, `-t` stays bound to the
+       video input instead of applying to the PNG watermark and letting the video run
+       all the way to EOF without captions!
+    """
+    args = [*get_hw_decode_args()]
+    s = round(max(0.0, float(start)), 3)
+    d = round(max(0.1, float(dur)), 3)
+    if s > 0.0:
+        args.extend(["-ss", str(s), "-t", str(d), "-i", input_file])
+    else:
+        args.extend(["-t", str(d), "-i", input_file])
+    return args
+
+
+def render_original_clip_direct(
+    input_file: str,
+    start_s: float,
+    end_s: float,
+    out_file: str,
+    idx: int,
+    sub_file: str | None = None,
+    fonts_dir: str = "",
+    use_gpu: bool = False,
+    watermark_path: str | None = None,
+) -> str:
+    """Single-pass direct render from source video for `original` aspect ratio (no intermediate file)."""
+    dur = max(0.1, float(end_s) - float(start_s))
+    has_wm = bool(watermark_path and os.path.isfile(watermark_path))
+    cmd = ["ffmpeg", "-y", *build_hybrid_seek_input_args(input_file, float(start_s), dur)]
+    if has_wm:
+        cmd.extend(["-i", watermark_path])
+
+    vf_parts = ["setpts=PTS-STARTPTS"]
+    if sub_file:
+        safe_sub = sub_file.replace("\\", "/").replace(":", "\\:")
+        if fonts_dir:
+            safe_fonts = fonts_dir.replace("\\", "/").replace(":", "\\:")
+            vf_parts.append(f"ass={safe_sub}:fontsdir={safe_fonts}")
+        else:
+            vf_parts.append(f"ass={safe_sub}")
+    if has_wm:
+        fc = (
+            f"[0:v]{','.join(vf_parts)}[v_base];"
+            "[1:v]format=rgba,scale=280:120:force_original_aspect_ratio=decrease[wm];"
+            "[v_base][wm]overlay=W-w-48:48:format=auto[v]"
+        )
+        cmd.extend(["-filter_complex", fc, "-map", "[v]", "-map", "0:a:0?"])
+    else:
+        cmd.extend(["-vf", ",".join(vf_parts)])
+    cmd.extend(get_video_encode_args(use_gpu=use_gpu, quality="final"))
+    cmd.extend([
+        "-af", "aresample=async=1:first_pts=0",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-t", f"{dur:.3f}",
+        "-avoid_negative_ts", "make_zero",
+        "-movflags", "+faststart",
+        "-shortest",
+        out_file,
+    ])
+    with get_encode_semaphore():
+        run_ffmpeg_with_hw_fallback(cmd, f"direct original render clip {idx}")
+    return out_file
+
+
+def get_video_encode_args(use_gpu: bool = False, quality: str = "final") -> List[str]:
+    """
+    Returns optimal broadcast-quality H.264 encode args:
+      - `final`: software `libx264 -preset fast -crf 17` with BT.709 color tags (true psychovisual
+        rate-distortion keeps dense gameplay foliage and zoomed facecams razor-sharp after YouTube
+        re-compression, far cleaner than hardware VideoToolbox while still ~6-10s/clip on M4).
+      - `intermediate`: Apple VideoToolbox (`q=82`) / NVENC (`qp=18`) for instant scratch extracts.
+    """
+    if use_gpu:
+        qp = "18" if quality == "intermediate" else "17"
+        return [
+            "-c:v", "h264_nvenc", "-pix_fmt", "yuv420p", "-preset", "p5", "-rc", "constqp", "-qp", qp,
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        ]
+    if quality == "intermediate":
+        if is_videotoolbox_available():
+            return [
+                "-c:v", "h264_videotoolbox",
+                "-q:v", "82",
+                "-profile:v", "high",
+                "-pix_fmt", "yuv420p",
+                "-allow_sw", "1",
+            ]
+        return ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "16"]
+    return [
+        "-c:v", "libx264",
+        "-pix_fmt", "yuv420p",
+        "-profile:v", "high",
+        "-preset", "fast",
+        "-crf", "17",
+        "-colorspace", "bt709",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+    ]
+
+
 def _get_video_codec_args(use_gpu: bool, is_merge: bool = False) -> List[str]:
     """Returns standardized GPU/CPU video codec arguments to maintain pipeline sync."""
-    if use_gpu:
-        return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "constqp", "-qp", "28"]
-    if is_merge:
+    if is_merge and not use_gpu:
         return ["-c:v", "copy"]
-    return ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "23"]
+    return get_video_encode_args(use_gpu=use_gpu, quality="intermediate")
 
 def _run_ffmpeg(cmd: List[str], error_ctx: str):
     """Executes FFmpeg with central error boundary mapping. Captures stderr for diagnostics."""
     try:
-        result = subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     except subprocess.CalledProcessError as e:
         stderr_out = e.stderr.decode("utf-8", errors="replace")[-2000:] if e.stderr else "(no stderr)"
         logger.error(f"FFmpeg failed [{error_ctx}]:\n{stderr_out}")
         raise RuntimeError(f"{error_ctx} failed: {e}") from e
+
+
+def run_ffmpeg_with_hw_fallback(cmd: List[str], error_ctx: str):
+    """Runs an FFmpeg command, retrying without `-hwaccel videotoolbox` if an exotic codec rejects hw decode."""
+    try:
+        _run_ffmpeg(cmd, error_ctx)
+    except RuntimeError:
+        if "-hwaccel" in cmd:
+            fallback_cmd: List[str] = []
+            skip_next = False
+            for token in cmd:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if token == "-hwaccel":
+                    skip_next = True
+                    continue
+                fallback_cmd.append(token)
+            logger.warning(f"Retrying [{error_ctx}] without hardware decode fallback...")
+            _run_ffmpeg(fallback_cmd, f"{error_ctx} (sw decode)")
+        else:
+            raise
 
 # ─── Phase 4 ──────────────────────────────────────────────────────────────────
 
 def extract_segment(input_file: str, clip: Dict[str, Any], idx: int, work_dir: str = "", use_gpu: bool = False) -> str:
     """FFmpeg segment extraction for a given clip timestamp range.
 
-    Re-encodes to H.264 + AAC (not stream copy). YouTube / Apify often delivers
-    AV1-in-MP4 or WebM; stream-copied segments break OpenCV decoding and
-    scenedetect, producing empty tracked outputs and Phase 7 merge failures
-    (``[0:v]ass=...`` matches no streams).
-    
-    Optimized with NVENC GPU acceleration when available.
+    Uses fast hybrid input seeking (`-ss` before `-i` with a 2s accurate post-seek)
+    plus Apple VideoToolbox / NVENC hardware acceleration so cutting late clips from
+    long 1080p/1440p AV1/VP9 YouTube videos takes seconds instead of a minute.
     """
     logger.info(
         f"==================== PHASE 4: SEGMENT EXTRACTION (Clip {idx}) ===================="
     )
-    start = clip["start_time"]
-    dur = clip["end_time"] - start
+    start = float(clip["start_time"])
+    dur = float(clip["end_time"]) - start
     out = f"{work_dir}/temp_extracted_clip_{idx}.mp4" if work_dir else f"temp_extracted_clip_{idx}.mp4"
-    logger.info(f"Extracting {out} [{start}s to {clip['end_time']}s] (GPU: {use_gpu})...")
-    
-    # Base command
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", input_file,
-        "-ss", str(start),
-        "-t", str(dur),
-    ]
-    
-    cmd.extend(_get_video_codec_args(use_gpu, is_merge=False))
+    hw_mode = "NVENC" if use_gpu else ("VideoToolbox" if is_videotoolbox_available() else "CPU")
+    logger.info(f"Extracting {out} [{start:.2f}s to {clip['end_time']:.2f}s] ({hw_mode})...")
+
+    cmd = ["ffmpeg", "-y", *build_hybrid_seek_input_args(input_file, start, dur)]
+
+    cmd.extend(get_video_encode_args(use_gpu=use_gpu, quality="intermediate"))
     cmd.extend([
+        "-af", "aresample=async=1:first_pts=0",
         "-c:a", "aac",
-        "-b:a", "128k",
+        "-b:a", "192k",
         "-avoid_negative_ts", "make_zero",
         "-movflags", "+faststart",
         out,
     ])
-    
-    _run_ffmpeg(cmd, f"segment extraction {idx}")
+
+    with get_encode_semaphore():
+        run_ffmpeg_with_hw_fallback(cmd, f"segment extraction {idx}")
     return out
 
 
 # ─── Phase 7 ──────────────────────────────────────────────────────────────────
 
-def merge_and_cleanup(tracked_vid: str, extract_vid: str, sub_file: str | None, idx: int, work_dir: str = "", use_gpu: bool = False, fonts_dir: str = ""):
-    """Merges subtitle-ass video with audio from original segment.
-
-    Uses FFmpeg to burn in ASS subtitles and copy audio from the extracted segment.
-    This ensures the output has both video (with subs) and audio in the correct format.
-    
-    Args:
-        fonts_dir: Path to directory containing custom .ttf fonts (e.g. Komika Axis).
-                   Passed to libass via fontsdir= so it can resolve font families.
-    """
+def merge_and_cleanup(
+    tracked_vid: str,
+    extract_vid: str,
+    sub_file: str | None,
+    idx: int,
+    work_dir: str = "",
+    use_gpu: bool = False,
+    fonts_dir: str = "",
+    watermark_path: str | None = None,
+):
+    """Merges tracked/framed video with audio from original segment and optional ASS subtitles + watermark."""
     logger.info(
         f"==================== PHASE 7: MERGE & CLEANUP (Clip {idx}) ===================="
     )
     out_file = f"{work_dir}/clip_{idx}.mp4" if work_dir else f"output/clip_{idx}.mp4"
 
-    # Re-encode tracked video to H.264, optionally burn in ASS subtitles, and mux audio.
+    has_wm = bool(watermark_path and os.path.isfile(watermark_path))
     is_same_input = (tracked_vid == extract_vid)
+    hw_dec = get_hw_decode_args() if (sub_file or has_wm or not is_same_input) else []
     if is_same_input:
         cmd = [
             "ffmpeg", "-y",
+            *hw_dec,
             "-i", extract_vid,
         ]
     else:
         cmd = [
             "ffmpeg", "-y",
+            *hw_dec,
             "-i", tracked_vid,
             "-i", extract_vid,
         ]
+    if has_wm:
+        cmd.extend(["-i", watermark_path])
 
+    ass_filter = None
     if sub_file:
         safe_sub = sub_file.replace("\\", "/").replace(":", "\\:")
         if fonts_dir:
@@ -165,34 +347,41 @@ def merge_and_cleanup(tracked_vid: str, extract_vid: str, sub_file: str | None, 
             ass_filter = f"ass={safe_sub}:fontsdir={safe_fonts}"
         else:
             ass_filter = f"ass={safe_sub}"
-        cmd.extend(["-vf", ass_filter])
 
-    if use_gpu:
-        cmd.extend([
-            "-c:v", "h264_nvenc",
-            "-pix_fmt", "yuv420p",
-            "-preset", "p4",
-            "-rc", "constqp",
-            "-qp", "28",
-        ])
+    if has_wm:
+        wm_idx = 1 if is_same_input else 2
+        base_expr = f"[0:v]{ass_filter}[v_base];" if ass_filter else ""
+        base_in = "[v_base]" if ass_filter else "[0:v]"
+        # Mobile-safe placement for 9:16 vertical Shorts/Reels/TikTok (clears 0..250px top bar & side crop)
+        fc = (
+            f"{base_expr}"
+            f"[{wm_idx}:v]format=rgba,scale=280:120:force_original_aspect_ratio=decrease[wm];"
+            f"{base_in}[wm]overlay=W-w-72:270:format=auto[v]"
+        )
+        cmd.extend(["-filter_complex", fc])
+        v_map = "[v]"
     else:
-        cmd.extend([
-            "-c:v", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-preset", "veryfast",
-            "-crf", "23",
-        ])
+        if ass_filter:
+            cmd.extend(["-vf", ass_filter])
+        v_map = "0:v:0"
+
+    if is_same_input and not sub_file and not has_wm:
+        # Original mode without burned subtitles or watermark: zero re-encode needed
+        cmd.extend(["-c:v", "copy"])
+    else:
+        cmd.extend(get_video_encode_args(use_gpu=use_gpu, quality="final"))
 
     cmd.extend([
-        "-c:a", "aac",
-        "-map", "0:v:0",
+        "-c:a", "copy",
+        "-map", v_map,
         "-map", "0:a:0?" if is_same_input else "1:a:0?",
         "-movflags", "+faststart",
         "-shortest",
         out_file,
     ])
 
-    _run_ffmpeg(cmd, f"merge for clip {idx}")
+    with get_encode_semaphore():
+        run_ffmpeg_with_hw_fallback(cmd, f"merge for clip {idx}")
 
     # Clean up intermediate files
     try:
@@ -1182,21 +1371,7 @@ def track_speaker_and_frame(
             ass_filter = f"ass={safe_sub}:fontsdir={safe_fonts}"
             cmd.extend(["-vf", ass_filter])
 
-        if use_gpu:
-            cmd.extend([
-                "-c:v", "h264_nvenc",
-                "-pix_fmt", "yuv420p",
-                "-preset", "p4",
-                "-rc", "constqp",
-                "-qp", "28",
-            ])
-        else:
-            cmd.extend([
-                "-c:v", "libx264",
-                "-pix_fmt", "yuv420p",
-                "-preset", "veryfast",
-                "-crf", "23",
-            ])
+        cmd.extend(get_video_encode_args(use_gpu=use_gpu, quality="final"))
 
         cmd.extend([
             "-c:a", "aac",

@@ -2,6 +2,10 @@ import numpy as np
 from itertools import product as product
 import torch
 from torch.autograd import Function
+try:
+    from torchvision.ops import nms as _tv_nms
+except ImportError:
+    _tv_nms = None
 
 
 def nms_(dets, thresh):
@@ -141,6 +145,11 @@ class Detect(object):
 
     def forward(self, loc_data, conf_data, prior_data):
 
+        # Always run post-processing/NMS on CPU to avoid MPS index_select overflow and maximize speed
+        loc_data = loc_data.detach().cpu()
+        conf_data = conf_data.detach().cpu()
+        prior_data = prior_data.detach().cpu()
+
         num = loc_data.size(0)
         num_priors = prior_data.size(0)
 
@@ -154,21 +163,28 @@ class Detect(object):
         output = torch.zeros(num, self.num_classes, self.top_k, 5)
 
         for i in range(num):
-            boxes = decoded_boxes[i].clone()
-            conf_scores = conf_preds[i].clone()
+            boxes = decoded_boxes[i]
+            conf_scores = conf_preds[i]
 
             for cl in range(1, self.num_classes):
                 c_mask = conf_scores[cl].gt(self.conf_thresh)
                 scores = conf_scores[cl][c_mask]
-                
-                if scores.dim() == 0:
-                    continue
-                l_mask = c_mask.unsqueeze(1).expand_as(boxes)
-                boxes_ = boxes[l_mask].view(-1, 4)
-                ids, count = nms(boxes_, scores, self.nms_thresh, self.nms_top_k)
-                count = count if count < self.top_k else self.top_k
 
-                output[i, cl, :count] = torch.cat((scores[ids[:count]].unsqueeze(1), boxes_[ids[:count]]), 1)
+                if scores.numel() == 0:
+                    continue
+                boxes_ = boxes[c_mask]
+                if _tv_nms is not None:
+                    if scores.numel() > self.nms_top_k:
+                        top_scores, top_idx = torch.topk(scores, self.nms_top_k)
+                        boxes_ = boxes_[top_idx]
+                        scores = top_scores
+                    keep = _tv_nms(boxes_, scores, self.nms_thresh)[:self.top_k]
+                    count = keep.numel()
+                    output[i, cl, :count] = torch.cat((scores[keep].unsqueeze(1), boxes_[keep]), 1)
+                else:
+                    ids, count = nms(boxes_, scores, self.nms_thresh, self.nms_top_k)
+                    count = count if count < self.top_k else self.top_k
+                    output[i, cl, :count] = torch.cat((scores[ids[:count]].unsqueeze(1), boxes_[ids[:count]]), 1)
 
         return output
 

@@ -105,6 +105,7 @@ class S3FDNet(nn.Module):
 
         self.softmax = nn.Softmax(dim=-1)
         self.detect = Detect()
+        self._priors_cache = {}
 
     def forward(self, x):
         size = x.size()[2:]
@@ -162,13 +163,17 @@ class S3FDNet(nn.Module):
         conf = torch.cat([o.view(o.size(0), -1) for o in conf], 1)
 
         with torch.no_grad():
-            self.priorbox = PriorBox(size, features_maps)
-            self.priors = self.priorbox.forward()
+            cache_key = (tuple(size), tuple(tuple(f) for f in features_maps))
+            priors = self._priors_cache.get(cache_key)
+            if priors is None:
+                priors = PriorBox(size, features_maps).forward()
+                self._priors_cache[cache_key] = priors
+            self.priors = priors
 
         output = self.detect.forward(
             loc.view(loc.size(0), -1, 4),
             self.softmax(conf.view(conf.size(0), -1, 2)),
-            self.priors.type(type(x.data)).to(self.device)
+            self.priors,
         )
 
         return output

@@ -63,3 +63,48 @@ class S3FD():
             bboxes = bboxes[keep]
 
         return bboxes
+
+    def detect_faces_batch(self, images, conf_th=0.8, scales=[1]):
+        """Batched GPU/MPS face detection across multiple same-sized RGB frames."""
+        if not images:
+            return []
+        h, w = images[0].shape[0], images[0].shape[1]
+        per_image_boxes = [np.empty(shape=(0, 5)) for _ in images]
+        scale_t = torch.Tensor([w, h, w, h])
+
+        with torch.no_grad():
+            for s in scales:
+                batch_list = []
+                for img in images:
+                    scaled_img = cv2.resize(img, dsize=(0, 0), fx=s, fy=s, interpolation=cv2.INTER_LINEAR)
+                    scaled_img = np.transpose(scaled_img, (2, 0, 1)).astype('float32')
+                    # RGB -> BGR mean subtraction -> RGB (exact parity with detect_faces)
+                    scaled_img = scaled_img[[2, 1, 0], :, :] - img_mean
+                    scaled_img = scaled_img[[2, 1, 0], :, :]
+                    batch_list.append(scaled_img)
+                x = torch.from_numpy(np.stack(batch_list, axis=0)).to(self.device)
+                detections = self.net(x).data
+                for b_idx in range(len(images)):
+                    rows = []
+                    for i in range(detections.size(1)):
+                        j = 0
+                        while j < detections.size(2) and detections[b_idx, i, j, 0] > conf_th:
+                            score = float(detections[b_idx, i, j, 0])
+                            pt = (detections[b_idx, i, j, 1:] * scale_t).cpu().numpy()
+                            rows.append((pt[0], pt[1], pt[2], pt[3], score))
+                            j += 1
+                    if rows:
+                        arr = np.array(rows, dtype=np.float64)
+                        per_image_boxes[b_idx] = (
+                            np.vstack((per_image_boxes[b_idx], arr))
+                            if len(per_image_boxes[b_idx])
+                            else arr
+                        )
+
+        results = []
+        for bboxes in per_image_boxes:
+            if len(bboxes) > 0:
+                keep = nms_(bboxes, 0.1)
+                bboxes = bboxes[keep]
+            results.append(bboxes)
+        return results
